@@ -1,13 +1,13 @@
 from __future__ import annotations
-from datetime import date
 
 from flask import Flask, abort, redirect, render_template, request, session, url_for
 
 import config
-from ledger import aggregator, auth, preferences, settlement, storage
+from ledger import aggregator, auth, clock, preferences, settlement, storage
 
 app = Flask(__name__)
 app.secret_key = config.FLASK_SECRET_KEY
+app.jinja_env.globals["csrf_token"] = auth.csrf_token
 
 EXPENSE_MODES = ("personal", "work", "travel")
 
@@ -15,6 +15,16 @@ EXPENSE_MODES = ("personal", "work", "travel")
 # ---------------------------------------------------------------------------
 # Auth
 # ---------------------------------------------------------------------------
+
+@app.before_request
+def verify_csrf():
+    """所有會改資料的 POST 都必須帶正確的 CSRF token，防止跨站偽造請求（例如惡意網站偷偷刪帳）。"""
+    if request.method != "POST":
+        return None
+    if not auth.csrf_is_valid(request.form.get(auth.CSRF_FORM_FIELD)):
+        abort(400, description="表單已過期或來源不明，請重新整理頁面後再送出。")
+    return None
+
 
 @app.before_request
 def require_login():
@@ -30,7 +40,7 @@ def login():
     if request.method == "POST":
         if auth.check_password(request.form.get("password", "")):
             session["logged_in"] = True
-            return redirect(request.args.get("next") or url_for("dashboard"))
+            return redirect(auth.safe_next_url(request.args.get("next")) or url_for("dashboard"))
         error = "密碼錯誤"
     return render_template("login.html", error=error)
 
@@ -66,9 +76,10 @@ def _mode_or_404(mode: str) -> dict:
     return config.MODE_CONFIG[mode]
 
 
-def _form_to_row(cfg: dict, form) -> dict:
-    row = {field: form.get(field, "").strip() for field in cfg["fields"] if field != "id"}
-    if not row.get("匯率"):
+def _form_to_row(fields: list[str], form) -> dict:
+    """把表單轉成一列資料（排除 id、去除空白、匯率留空時預設為 1），記帳與股票共用。"""
+    row = {field: form.get(field, "").strip() for field in fields if field != "id"}
+    if "匯率" in fields and not row.get("匯率"):
         row["匯率"] = "1"
     return row
 
@@ -77,7 +88,7 @@ def _form_to_row(cfg: dict, form) -> dict:
 def mode_entries(mode):
     cfg = _mode_or_404(mode)
     if request.method == "POST":
-        row = _form_to_row(cfg, request.form)
+        row = _form_to_row(cfg["fields"], request.form)
         storage.append_row(cfg["file"], cfg["fields"], row)
         return redirect(url_for("mode_entries", mode=mode))
 
@@ -90,7 +101,7 @@ def mode_entries(mode):
         mode=mode,
         cfg=cfg,
         rows=rows,
-        today=date.today().isoformat(),
+        today=clock.today_str(),
         settings=settings,
         accounts=accounts,
     )
@@ -100,9 +111,7 @@ def mode_entries(mode):
 def mode_batch(mode):
     cfg = _mode_or_404(mode)
     if request.method == "POST":
-        header = {field: request.form.get(field, "").strip() for field in cfg["fields"] if field != "id"}
-        if not header.get("匯率"):
-            header["匯率"] = "1"
+        header = _form_to_row(cfg["fields"], request.form)
 
         items = request.form.getlist("項目[]")
         amounts = request.form.getlist("金額[]")
@@ -122,7 +131,7 @@ def mode_batch(mode):
         "batch_entries.html",
         mode=mode,
         cfg=cfg,
-        today=date.today().isoformat(),
+        today=clock.today_str(),
         settings=settings,
         accounts=accounts,
     )
@@ -137,7 +146,7 @@ def mode_edit(mode, row_id):
         abort(404)
 
     if request.method == "POST":
-        updates = _form_to_row(cfg, request.form)
+        updates = _form_to_row(cfg["fields"], request.form)
         storage.update_row(cfg["file"], cfg["fields"], row_id, updates)
         return redirect(url_for("mode_entries", mode=mode))
 
@@ -149,7 +158,7 @@ def mode_edit(mode, row_id):
         rows=[],
         edit_row=row,
         accounts=accounts,
-        today=date.today().isoformat(),
+        today=clock.today_str(),
         settings=preferences.load_settings(),
     )
 
@@ -234,9 +243,7 @@ def share_travel(token):
 @app.route("/stock", methods=["GET", "POST"])
 def stock():
     if request.method == "POST":
-        row = {field: request.form.get(field, "").strip() for field in config.STOCK_FIELDS if field != "id"}
-        if not row.get("匯率"):
-            row["匯率"] = "1"
+        row = _form_to_row(config.STOCK_FIELDS, request.form)
         storage.append_row(config.STOCK_FILE, config.STOCK_FIELDS, row)
         return redirect(url_for("stock"))
 
@@ -245,7 +252,7 @@ def stock():
     holdings = aggregator.stock_holdings()
     accounts = storage.read_rows(config.ACCOUNTS_FILE, config.ACCOUNTS_FIELDS)
     return render_template(
-        "stock.html", rows=rows, holdings=holdings, today=date.today().isoformat(), accounts=accounts
+        "stock.html", rows=rows, holdings=holdings, today=clock.today_str(), accounts=accounts
     )
 
 
@@ -257,13 +264,13 @@ def stock_edit(row_id):
         abort(404)
 
     if request.method == "POST":
-        updates = {field: request.form.get(field, "").strip() for field in config.STOCK_FIELDS if field != "id"}
+        updates = _form_to_row(config.STOCK_FIELDS, request.form)
         storage.update_row(config.STOCK_FILE, config.STOCK_FIELDS, row_id, updates)
         return redirect(url_for("stock"))
 
     accounts = storage.read_rows(config.ACCOUNTS_FILE, config.ACCOUNTS_FIELDS)
     return render_template(
-        "stock.html", rows=[], edit_row=row, holdings={}, accounts=accounts, today=date.today().isoformat()
+        "stock.html", rows=[], edit_row=row, holdings={}, accounts=accounts, today=clock.today_str()
     )
 
 
@@ -287,7 +294,7 @@ def stock_prices():
                     "目前市價": request.form.get("目前市價", "").strip(),
                     "幣別": request.form.get("幣別", "").strip() or "TWD",
                     "匯率": request.form.get("匯率", "").strip() or "1",
-                    "更新日期": date.today().isoformat(),
+                    "更新日期": clock.today_str(),
                 },
             )
         return redirect(url_for("stock_prices"))
@@ -319,11 +326,12 @@ def accounts():
     _, details = aggregator.account_balances()
     balances_by_name = {d["name"]: d["balance_twd"] for d in details}
     return render_template(
-        "accounts.html", rows=rows, balances_by_name=balances_by_name, today=date.today().isoformat()
+        "accounts.html", rows=rows, balances_by_name=balances_by_name, today=clock.today_str()
     )
 
 
-@app.route("/accounts/<name>/delete", methods=["POST"])
+# 用 path 轉換器：帳戶名稱可能含「/」（例如「台新/信用卡」），預設的字串轉換器會比對不到
+@app.route("/accounts/<path:name>/delete", methods=["POST"])
 def account_delete(name):
     storage.delete_keyed_row(config.ACCOUNTS_FILE, config.ACCOUNTS_FIELDS, "帳戶名稱", name)
     return redirect(url_for("accounts"))
